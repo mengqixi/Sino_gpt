@@ -120,6 +120,16 @@ const ORGANIZER_PLATFORMS = [
   { id: "jd", label: "京东", available: true }
 ] as const;
 type OrganizerPlatform = "vip" | "jd";
+type ImageDownload = { url: string; name: string };
+
+function startDownload(url: string, name = "") {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = name;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+}
 type PreviewFolder = "800" | "750";
 const JD_SINGLE_FOLDER_FILES = new Set(["0-无logo.jpg", "透明.png"]);
 const JD_SLOT_FILES = ["0-无logo.jpg", "1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "透明.png"];
@@ -132,10 +142,11 @@ const ORGANIZER_CANVAS_FONT = '"OrganizerNotoSans"';
 // Keep persisted preview signatures aligned with backend PREVIEW_RENDER_VERSION
 // and ORGANIZER_LAYER_RENDER_VERSION. Bump this token whenever either renderer
 // changes so a refresh cannot revive an older exact preview from sessionStorage.
-const ORGANIZER_RENDER_STATE_VERSION = "34:1";
+const ORGANIZER_RENDER_STATE_VERSION = "35:1";
 const ORGANIZER_SESSION_SNAPSHOT_VERSION = 2;
 
 let organizerCanvasFontsReady: Promise<unknown> | null = null;
+let organizerCanvasFontsLoaded = false;
 let organizerPreviewGeneration = Date.now() * 1000;
 
 function nextOrganizerPreviewGeneration() {
@@ -152,7 +163,9 @@ function ensureOrganizerCanvasFonts() {
       document.fonts.load(`400 19px ${ORGANIZER_CANVAS_FONT}`),
       document.fonts.load(`500 12px ${ORGANIZER_CANVAS_FONT}`),
       document.fonts.load(`700 32px ${ORGANIZER_CANVAS_FONT}`)
-    ]);
+    ]).then(() => {
+      organizerCanvasFontsLoaded = true;
+    });
   }
   return organizerCanvasFontsReady;
 }
@@ -922,7 +935,7 @@ function preparedProductCutout(url: string, image: HTMLImageElement) {
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, image.naturalWidth);
   canvas.height = Math.max(1, image.naturalHeight);
-  canvas.getContext("2d")?.drawImage(image, 0, 0);
+  canvas.getContext("2d", { willReadFrequently: true })?.drawImage(image, 0, 0);
   livePreparedProductCache.set(url, canvas);
   return canvas;
 }
@@ -1208,11 +1221,23 @@ function liveInfoMeasurementBounds(canvas: HTMLCanvasElement): PixelBounds {
     const crescentShoulder = count >= Math.max(6, Math.round(maxRowWidth * 0.10))
       && rowSpans[index] >= Math.max(12, Math.round(fullWidth * 0.55))
       && rowLongestSegments[index] >= Math.max(6, Math.round(fullWidth * 0.07))
+      && (index - fullTop <= (fullBottom - fullTop) * 0.10
+        || rowLongestSegments[index] >= fullWidth * 0.11
+        || count >= maxRowWidth * 0.24)
       && fill >= 0.12
       && fill <= 0.82;
     return coreBody || crescentShoulder;
   }));
   if (!broadRun) return { left: fullLeft, top: fullTop, right: fullRight, bottom: fullBottom };
+  let roundedTop = broadRun.start;
+  while (roundedTop > fullTop
+    && rowLongestSegments[roundedTop - 1] >= maxRowWidth * 0.32
+    && rowCounts[roundedTop - 1] >= rowSpans[roundedTop - 1] * 0.80) {
+    roundedTop -= 1;
+  }
+  if (broadRun.start - roundedTop <= Math.min((fullBottom - fullTop) * 0.14, (broadRun.end - broadRun.start) * 0.25)) {
+    broadRun.start = roundedTop;
+  }
   const columnCounts = new Array<number>(canvas.width).fill(0);
   for (let y = broadRun.start; y < broadRun.end; y += 1) {
     for (let x = 0; x < canvas.width; x += 1) {
@@ -1252,6 +1277,11 @@ function liveHandleVisualLift(canvas: HTMLCanvasElement) {
     : Math.max(0, Math.min(1, (headroom / bodyHeight - 0.06) / 0.28));
   liveHandleLiftCache.set(canvas, lift);
   return lift;
+}
+
+function lengthRulerClearance(layerHeight: number, body: PixelBounds, rulerBody: PixelBounds) {
+  const overhang = Math.max(0, layerHeight - body.bottom);
+  return overhang * (rulerBody.bottom - rulerBody.top) / Math.max(1, body.bottom - body.top) + 10;
 }
 
 function infoRulerGeometry(body: PixelBounds, gapScale = 1) {
@@ -1953,7 +1983,8 @@ function drawJdComparisonPreview(
   const lengthLabel = dimensionMmLabel(productInfo.product_length, "200mm");
   const heightLabel = dimensionMmLabel(productInfo.product_height, `${Math.round(geometry.heightMm)}mm`);
   const productRulerBody = storedProductRulerBase(draft) || geometry.body;
-  const horizontalY = Math.min(output.height - 70, productRulerBody.bottom + rulerGap);
+  const lengthGap = Math.max(rulerGap, lengthRulerClearance(layer.canvas.height, layer.body, productRulerBody));
+  const horizontalY = Math.min(output.height - 70, Math.round(productRulerBody.bottom + lengthGap));
   const verticalX = Math.max(30, productRulerBody.left - rulerGap);
   const productRulerCenter = {
     x: (productRulerBody.left + productRulerBody.right) / 2,
@@ -2368,6 +2399,10 @@ function LiveSlotPreview({ sourceUrl, sourceImageId, compositePrimaryUrl, compos
           organizerLayerBounds(layerInfo?.product_body_bbox) || undefined
         );
         const ruler = infoRulerGeometry(baseBody, draft.product_ruler_gap_scale || 1);
+        if (infoLayoutBody) {
+          const clearance = lengthRulerClearance(drawSourceHeight, infoLayoutBody, baseBody);
+          ruler.horizontalY = Math.max(ruler.horizontalY, Math.round(baseBody.bottom + clearance));
+        }
         const productRulerCenter = {
           x: areaX + areaWidth / 2,
           y: areaY + areaHeight / 2
@@ -2449,9 +2484,12 @@ function LiveSlotPreview({ sourceUrl, sourceImageId, compositePrimaryUrl, compos
     if (logoReference) logoReference.addEventListener("load", draw);
     if (preparedProduct) preparedProduct.addEventListener("load", draw);
     draw();
-    void ensureOrganizerCanvasFonts().then(() => {
-      if (!disposed) draw();
-    });
+    // Redraw once when fonts first arrive, not twice on every drag/zoom.
+    if (!organizerCanvasFontsLoaded) {
+      void ensureOrganizerCanvasFonts().then(() => {
+        if (!disposed) draw();
+      });
+    }
     return () => {
       disposed = true;
       image.removeEventListener("load", draw);
@@ -2504,7 +2542,7 @@ function slotPreviewSignature(
     targetFolder,
     slot,
     productInfo: slot.file_name === "401.jpg"
-      ? productInfo
+      ? { ...productInfo, product_name: undefined }
       : platform === "jd" && slot.file_name === "5.jpg" ? jdSizeInfo : undefined
   });
 }
@@ -3934,6 +3972,8 @@ export default function VipOrganizer({ active, initialProductFile, onInitialProd
   const [analysisConfigs, setAnalysisConfigs] = useState<any[]>([]);
   const [analysisConfigId, setAnalysisConfigId] = useState<number | "">("");
   const [busy, setBusy] = useState(false);
+  const [exportMode, setExportMode] = useState<"zip" | "images" | null>(null);
+  const [imageDownloads, setImageDownloads] = useState<ImageDownload[]>([]);
   const [uploadingKinds, setUploadingKinds] = useState<Set<"product" | "model" | "tag">>(() => new Set());
   const uploadsBusy = uploadingKinds.size > 0;
   const uiBusy = busy || uploadsBusy;
@@ -5376,7 +5416,14 @@ export default function VipOrganizer({ active, initialProductFile, onInitialProd
     return `【人工·${ROLE_LABELS[fixedRole || role] || "局部细节"}${fixedRole ? "" : tagText}】${asset.file_name}`;
   }
 
-  async function exportZip() {
+  const platformName = platform === "jd" ? "京东" : "唯品会";
+  const exportDisabled = uiBusy || previewBusy || platformSwitching || platformRegenerating;
+  useEffect(() => {
+    setImageDownloads([]);
+  }, [sessionId, platform, slots, info]);
+
+  async function exportResults(mode: "zip" | "images") {
+    if (exportDisabled) return;
     const productInfo = organizerProductInfo();
     if (platform === "jd" && !jdComparisonDimensionsReady(productInfo)) {
       setMessage("请先填写商品长和高，再下载京东套图");
@@ -5387,25 +5434,41 @@ export default function VipOrganizer({ active, initialProductFile, onInitialProd
       return;
     }
     setBusy(true);
+    setExportMode(mode);
+    setImageDownloads([]);
     setMessage("");
     try {
       const result = await api.exportVipOrganizer({
         session_id: sessionId,
         slots,
         product_info: productInfo,
-        platform
+        platform,
+        include_zip: mode === "zip"
       });
-      const anchor = document.createElement("a");
-      anchor.href = result.download_url;
-      anchor.download = "";
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      const platformName = platform === "jd" ? "京东" : "唯品会";
-      setMessage(result.missing.length ? `ZIP 已下载，共 ${result.generated_count} 张，缺少：${result.missing.join("、")}` : `${platformName}套图 ZIP 已开始下载`);
+      const missing = result.missing.length ? `，缺少：${result.missing.join("、")}` : "";
+      if (mode === "zip") {
+        if (!result.download_url) throw new Error("未生成 ZIP，请重试");
+        startDownload(result.download_url);
+        setMessage(`${platformName}套图 ZIP 已开始下载，共 ${result.generated_count} 张${missing}`);
+        return;
+      }
+      // Use final export files, not the lower-quality editor previews.
+      const files = result.previews.map((url) => ({
+        url,
+        name: url.split("/").slice(platform === "jd" ? -2 : -1).join("_")
+      }));
+      if (!files.length) throw new Error(`没有可下载的${platformName}图片${missing}`);
+      setImageDownloads(files);
+      for (const [index, file] of files.entries()) {
+        // Space out requests; browsers can block bursts of multiple downloads.
+        if (index) await new Promise((resolve) => window.setTimeout(resolve, 250));
+        startDownload(file.url, file.name);
+      }
+      setMessage(`已发起 ${files.length} 张${platformName}图片下载${missing}。若浏览器拦截，请允许下载多个文件，或展开“单张补下载”。`);
     } catch (error: any) {
       setMessage(error.message);
     } finally {
+      setExportMode(null);
       setBusy(false);
     }
   }
@@ -5818,7 +5881,20 @@ export default function VipOrganizer({ active, initialProductFile, onInitialProd
             </section>)}
           </div>
           <div className="organizer-export-bar">
-            <button className="primary" disabled={uiBusy || previewBusy} onClick={exportZip}>{uiBusy ? <LoaderCircle className="spin" size={18} /> : <Download size={18} />}下载 ZIP</button>
+            <button className="primary" disabled={exportDisabled} onClick={() => exportResults("zip")}>
+              {exportMode === "zip" ? <LoaderCircle className="spin" size={18} /> : <Download size={18} />}下载 ZIP
+            </button>
+            <button disabled={exportDisabled} onClick={() => exportResults("images")}>
+              {exportMode === "images" ? <LoaderCircle className="spin" size={18} /> : <FileImage size={18} />}
+              批量下载{platformName}图片
+            </button>
+            {exportMode === "images" && <span role="status">{imageDownloads.length ? "请允许浏览器下载多个文件" : "正在生成成品图…"}</span>}
+            {imageDownloads.length > 0 && !exportMode && <details className="organizer-download-links">
+              <summary>单张补下载（{imageDownloads.length} 张）</summary>
+              <div className="button-row">
+                {imageDownloads.map(({ name, url }) => <a key={url} href={url} download={name}>{name}</a>)}
+              </div>
+            </details>}
           </div>
         </section>
       </>}

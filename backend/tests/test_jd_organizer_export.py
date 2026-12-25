@@ -26,12 +26,16 @@ def test_jd_export_uses_separate_800_and_750_folders(tmp_path, monkeypatch):
         for file_name, *_ in service.JD_SLOT_DEFINITIONS
     ]
     session_id = "a" * 32
-    result = service._export_package(session_id, slots, {}, "jd")
+    result = service._export_package(
+        session_id, slots, {"product_length": "185", "product_height": "150"}, "jd"
+    )
     export_id = result["download_url"].split("/")[-2]
     zip_path = service.export_zip(session_id, export_id)
 
     with zipfile.ZipFile(zip_path) as archive:
         names = set(archive.namelist())
+        assert archive.testzip() is None
+        assert all(item.compress_type == zipfile.ZIP_STORED for item in archive.infolist())
 
     expected_800 = {
         "800/0-无logo.jpg",
@@ -46,6 +50,29 @@ def test_jd_export_uses_separate_800_and_750_folders(tmp_path, monkeypatch):
 
     assert names == expected_800 | expected_750
     assert all(name.startswith(("800/", "750/")) for name in names)
+
+
+def test_batch_download_exports_only_current_platform_files_without_zip(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "_session_result_dir", lambda _: tmp_path)
+    monkeypatch.setattr(service, "_validate_slot_map", lambda *_: None)
+    monkeypatch.setattr(service, "_assert_session_active", lambda _: None)
+    monkeypatch.setattr(service, "_session_write_checkpoint", lambda _: None)
+    monkeypatch.setattr(
+        service, "_render_slot_image",
+        lambda name, *_: Image.new("RGB", (24, 24), "white") if name in {"401.jpg", "5.jpg"} else None,
+    )
+    info = {"product_length": "185", "product_height": "150", "product_thickness": "65"}
+    for platform, expected in (("vip", {"401.jpg"}), ("jd", {"800/5.jpg", "750/5.jpg"})):
+        result = service._export_package("a" * 32, [], info, platform, include_zip=False)
+        assert result["download_url"] is None
+        assert result["generated_count"] == len(expected)
+        assert {url.split("/files/")[1] for url in result["previews"]} == expected
+        assert result["missing"]
+        for url in result["previews"]:
+            path = tmp_path / url.split("/exports/")[1].split("/", 1)[1].replace("/files/", "/")
+            with Image.open(path) as image:
+                assert image.size == (24, 24)
+    assert not list(tmp_path.glob("*.zip"))
 
 
 def _dark_pixel_bbox(image: Image.Image) -> tuple[int, int, int, int]:
@@ -708,6 +735,68 @@ def test_vip_info_measurement_excludes_thick_tote_handles():
     assert bottom >= 405
     assert left <= 50
     assert right >= 390
+
+
+def test_measurement_excludes_wide_braided_handle_and_hanging_cords():
+    layer = Image.new("RGBA", (420, 740), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    draw.line([(87, 310), (150, 60), (210, 25), (270, 60), (333, 310)], fill="pink", width=32)
+    draw.rectangle((10, 310, 409, 639), fill="pink")
+    draw.line((210, 630, 270, 727), fill="pink", width=6)
+    for measure in (service._info_measurement_bbox, service._jd_product_body_bbox):
+        assert measure(layer) == (10, 310, 410, 640)
+
+
+def test_measurement_recovers_solid_rounded_top_but_stops_at_handle():
+    layer = Image.new("RGBA", (400, 460), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    draw.arc((150, 20, 250, 160), 180, 360, fill="black", width=12)
+    draw.rounded_rectangle((10, 80, 389, 439), radius=145, fill="brown")
+    for measure in (service._info_measurement_bbox, service._jd_product_body_bbox):
+        _, top, _, _ = measure(layer)
+        assert 80 <= top <= 85
+
+
+def test_opaque_background_inside_tall_handle_is_not_a_rounded_top():
+    layer = Image.new("RGBA", (400, 580), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    draw.rounded_rectangle((110, 15, 290, 280), radius=80, fill="white", outline="black", width=15)
+    draw.rectangle((10, 245, 389, 569), fill="black")
+    assert service._info_measurement_bbox(layer)[1] == 245
+    assert service._handle_visual_lift(layer) == 1.0
+
+
+def test_dangling_cord_length_ruler_clears_product_and_keeps_its_own_anchor():
+    layer = Image.new("RGBA", (300, 500), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    draw.rectangle((10, 90, 289, 399), fill="red")
+    draw.line((140, 390, 185, 490), fill="red", width=6)
+    info = {"product_length": "200", "product_height": "210", "product_thickness": "60"}
+    for size in ((750, 665), (800, 800), (750, 1000)):
+        with (
+            patch.object(service, "_product_cutout", return_value=layer),
+            patch.object(service, "_transform_product_ruler_segment", wraps=service._transform_product_ruler_segment) as transform,
+        ):
+            def render(adjustment):
+                transform.reset_mock()
+                if size == (750, 665):
+                    page = service._info_page(info, layer, adjustment)
+                else:
+                    page = service._jd_size_comparison_page(None, size, info, adjustment, prepared_cutout=layer)
+                return page, transform.call_args_list[0].args[0][1]
+
+            page, line_y = render(None)
+            pixels = np.asarray(page)
+            red = (pixels[:, :, 0] > 180) & (pixels[:, :, 1] < 70) & (pixels[:, :, 2] < 70)
+            assert line_y >= np.where(red)[0].max() + 9
+            if size == (750, 665):
+                body = service._paste_info_product(Image.new("RGB", size), layer, None)
+                assert line_y < 545
+            else:
+                body = service._jd_size_product_layout(layer, service._jd_product_body_bbox(layer), size, info, None)["body_box"]
+            stored = {f"product_ruler_base_{key}": value for key, value in zip(("left", "top", "right", "bottom"), body)}
+            _, moved_line_y = render({**stored, "zoom": 1.15, "offset_y": -0.12})
+            assert moved_line_y == line_y
 
 
 def test_vip_info_measurement_includes_hobo_body_shoulders():

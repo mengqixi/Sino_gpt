@@ -38,6 +38,7 @@ def _handle(payload: dict[str, Any]) -> Any:
             payload["slots"],
             payload["product_info"],
             payload["platform"],
+            include_zip=payload.get("include_zip", True),
         )
     raise ValueError("Unsupported organizer worker operation")
 

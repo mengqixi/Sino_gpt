@@ -453,6 +453,37 @@ class VipOrganizerSessionIsolationTests(unittest.TestCase):
             service.analyze_assets(session_id, [image_id], [], [])
             self.assertEqual(decode.call_count, 2)
 
+    def test_metrics_use_union_bounds_and_sum_non_overlapping_components(self):
+        session_id = service.start_session()["session_id"]
+        _, path = self._add_image_asset(session_id)
+        image = Image.new("RGB", (100, 100), "white")
+        image.paste((225, 255, 255), (30, 30, 40, 40))  # exactly at distance 30
+        image.save(path, format="PNG")
+        empty = service._cached_image_metrics(path, 1, path.stat().st_size, path.name)
+        self.assertEqual(empty["component_count"], 0)
+        self.assertEqual(empty["foreground_ratio"], 0)
+        image.paste("black", (10, 10, 30, 20))
+        image.paste("black", (60, 60, 70, 80))
+        image.paste("black", (95, 95, 96, 96))  # below the noise threshold
+        image.save(path, format="PNG")
+        result = service._cached_image_metrics(path, 2, path.stat().st_size, path.name)
+        self.assertEqual(result["component_count"], 2)
+        self.assertEqual(result["foreground_ratio"], 0.04)
+        self.assertEqual(result["bbox_ratio"], 0.42)
+        self.assertEqual(result["main_component_ratio"], 2)
+
+    def test_info_cache_ignores_name_but_tracks_rendered_fields(self):
+        slot = {"image_ids": [1], "adjustments": [], "logo_color": "black"}
+
+        def cache_id(**info):
+            return service._preview_cache_id("401.jpg", slot, info, "vip")
+
+        self.assertEqual(cache_id(), cache_id(product_name="新款"))
+        for key in ("product_length", "product_height", "product_thickness", "product_width",
+                    "main_material", "lining_material", "wearing_method", "disclaimer"):
+            with self.subTest(field=key):
+                self.assertNotEqual(cache_id(), cache_id(**{key: "123"}))
+
     def test_jd_comparison_cache_ignores_vip_text_but_tracks_dimensions(self):
         slot = {"image_ids": [1], "adjustments": [], "logo_color": "black"}
         info = {"product_length": "185", "product_height": "150"}

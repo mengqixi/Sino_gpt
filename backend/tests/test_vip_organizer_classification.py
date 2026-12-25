@@ -14,6 +14,7 @@ from backend.services.vip_organizer_service import (
     _detail_shape_offset_y,
     _api_analysis_prompt,
     _font,
+    _has_centered_wordmark,
     _info_page,
     _info_product_auto_layout,
     _info_value_lines,
@@ -49,6 +50,87 @@ def metrics(**overrides):
     }
     values.update(overrides)
     return values
+
+
+class BagViewSelectionTests(unittest.TestCase):
+    def slots(self, samples, roles=None, tags=None, platform="jd"):
+        rows = {i: dict(sample, id=i, file_name=f"asset-{i}.jpg") for i, sample in enumerate(samples, 1)}
+        with (
+            patch("backend.services.vip_organizer_service._validate_session_assets"),
+            patch("backend.services.vip_organizer_service._uploaded_rows", side_effect=lambda ids: [rows[i] for i in ids]),
+            patch("backend.services.vip_organizer_service._image_metrics", side_effect=lambda row: dict(row)),
+        ):
+            result = analyze_assets("session", list(rows), [], [], roles, tags, platform=platform)
+        return {slot["file_name"]: slot for slot in result["slots"]}
+
+    def test_wordmark_requires_centered_row_not_repeating_zipper_teeth(self):
+        hsv = np.zeros((400, 400, 3), dtype=np.uint8)
+        for x in (164, 184, 204, 224):
+            hsv[240:264, x:x + 12] = (25, 155, 185)
+        self.assertTrue(_has_centered_wordmark(hsv))
+        self.assertFalse(_has_centered_wordmark(np.roll(hsv, 120, axis=0)))
+        for x in (144, 244):
+            hsv[240:264, x:x + 12] = (25, 155, 185)
+        self.assertFalse(_has_centered_wordmark(hsv))
+
+    def test_spread_chain_and_diagonal_opening_are_not_fronts(self):
+        sparse = metrics(main_component_ratio=1, main_component_fill_ratio=0.4,
+                         main_symmetry_error=0.4, main_top_fill_ratio=0.5,
+                         main_bottom_fill_ratio=0.3, main_base_fill_ratio=0.16)
+        self.assertEqual(_classify_product_metrics(sparse)[:2], ("strap", ["strap_chain"]))
+        self.assertNotEqual(_classify_product_metrics(dict(sparse, main_base_fill_ratio=0.5))[0], "strap")
+        opening = dict(sparse, main_component_fill_ratio=0.52, main_bottom_fill_ratio=0.54,
+                       main_angle_degrees=50, main_center_y=0.62)
+        self.assertEqual(_classify_product_metrics(opening)[0], "top")
+
+    def test_detail_priority_and_explicit_tags_on_both_platforms(self):
+        samples = [
+            metrics(bbox_ratio=1, main_component_ratio=1, sharpness=3200, view_asymmetry=0.45),
+            metrics(bbox_ratio=0.6, main_component_ratio=1, view_wordmark=1, center_gold_ratio=0),
+            metrics(bbox_ratio=1, main_component_ratio=1, component_count=12,
+                    main_component_fill_ratio=0.85, view_center_shadow=45, center_gold_ratio=0.4),
+            metrics(bbox_ratio=1, main_component_ratio=1, component_count=8,
+                    main_component_fill_ratio=0.6, view_center_shadow=40, foreground_fill_ratio=0.8),
+        ]
+        for platform, logo, lining in (("jd", "3.jpg", "4.jpg"), ("vip", "4.jpg", "15.jpg")):
+            auto = self.slots(samples, platform=platform)
+            self.assertEqual(auto[logo]["image_ids"], [2])
+            self.assertEqual(auto[lining]["image_ids"], [3])
+            manual = self.slots(samples, tags={1: ["logo"], 4: ["inner_pocket_label"]}, platform=platform)
+            self.assertEqual(manual[logo]["image_ids"], [1])
+            self.assertEqual(manual[lining]["image_ids"], [4])
+            self.assertEqual(manual[lining]["confidence"], 100)
+            if platform == "vip":
+                self.assertEqual(manual["605.jpg"]["image_ids"], [1])
+                self.assertEqual(manual["604.jpg"]["image_ids"], [4])
+        cleared = self.slots(samples, roles={3: "ignore"}, tags={2: []})
+        self.assertEqual(cleared["3.jpg"]["image_ids"], [1])
+        self.assertEqual(cleared["4.jpg"]["image_ids"], [4])
+
+    def test_duplicate_front_prefers_plain_shot_unless_user_selects_accessory(self):
+        samples = [
+            metrics(object_ratio=1.31, view_asymmetry=0.015, main_symmetry_error=0.02, center_gold_ratio=0),
+            metrics(object_ratio=1.31, view_asymmetry=0.08, main_symmetry_error=0.07, center_gold_ratio=0.03),
+        ]
+        slots = self.slots(samples, platform="vip")
+        self.assertEqual(slots["606.jpg"]["image_ids"][0], 1)
+        self.assertEqual(slots["401.jpg"]["image_ids"], [1])
+        self.assertEqual(self.slots(samples, roles={2: "front"})["5.jpg"]["image_ids"], [2])
+
+    def test_missing_closeups_fall_back_to_front_and_top_with_warning(self):
+        samples = [metrics(object_ratio=1.31), metrics(object_ratio=0.8, foreground_ratio=0.1)]
+        slots = self.slots(samples)
+        for filename, expected in (("3.jpg", 1), ("4.jpg", 2)):
+            self.assertEqual(slots[filename]["image_ids"], [expected])
+            self.assertLess(slots[filename]["confidence"], 50)
+            self.assertIn("人工确认", slots[filename]["reason"])
+
+    def test_no_front_or_closeups_prefers_angle_over_opening_for_logo(self):
+        samples = [metrics(), metrics(object_ratio=0.8, foreground_ratio=0.1)]
+        slots = self.slots(samples)
+        self.assertEqual(slots["3.jpg"]["image_ids"], [1])
+        self.assertEqual(slots["4.jpg"]["image_ids"], [2])
+        self.assertLess(slots["3.jpg"]["confidence"], 50)
 
 
 class VipOrganizerClassificationTests(unittest.TestCase):
@@ -353,6 +435,13 @@ class VipOrganizerClassificationTests(unittest.TestCase):
         assert foreground is not None
         self.assertGreaterEqual(foreground[2] - foreground[0], 270)
         self.assertAlmostEqual((foreground[0] + foreground[2]) / 2, 521.5, delta=2)
+
+    def test_info_page_manual_zoom_only_composites_the_product_once(self):
+        source = self._small_catalog_product()
+        with patch("backend.services.vip_organizer_service._paste_info_product",
+                   wraps=_paste_info_product) as paste:
+            _info_page({}, source, {"zoom": 1.2, "offset_x": 0.1})
+        self.assertEqual(paste.call_count, 1)
 
     def test_info_page_reflows_each_section_after_manual_breaks(self):
         info = {
