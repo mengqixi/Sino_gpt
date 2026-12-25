@@ -22,7 +22,7 @@ jobs:
           - os: windows-latest
             artifact: SinoImageTool-Windows-x64
             platform: windows
-          - os: macos-14
+          - os: macos-15
             artifact: SinoImageTool-macOS-arm64
             platform: macos
             architecture: arm64
