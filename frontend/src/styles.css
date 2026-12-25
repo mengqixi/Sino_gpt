@@ -217,7 +217,10 @@
 .confidence-high { color: #266044; background: #e6f2e9; }
 .confidence-medium { color: #805d16; background: #fff3d8; }
 .confidence-low { color: #9a3d31; background: #fbe5e1; }
-.organizer-export-bar { position: sticky; bottom: 0; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 16px -20px -20px; padding: 14px 20px; border-top: 1px solid #dfe4e1; background: rgba(255,255,255,.97); }
+.organizer-export-bar { position: sticky; bottom: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 16px -20px -20px; padding: 14px 20px; border-top: 1px solid #dfe4e1; background: rgba(255,255,255,.97); }
+.organizer-download-links summary { cursor: pointer; color: #1f4f43; }
+.organizer-download-links[open] { width: 100%; max-height: 30vh; overflow: auto; }
+.organizer-download-links .button-row { margin-top: 8px; }
 .organizer-export-bar span { display: inline-flex; align-items: center; gap: 7px; }
 .organizer-status-message { max-width: 920px; margin: 16px auto 0; text-align: center; }
 

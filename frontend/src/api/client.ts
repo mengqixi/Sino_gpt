@@ -120,7 +120,12 @@ export const api = {
     ));
     return request<any>(`/api/vip-organizer/assets/${imageId}/organizer-layer-info?${params.toString()}`, { signal });
   },
-  exportVipOrganizer: (payload: any) => request<any>("/api/vip-organizer/export", { method: "POST", body: JSON.stringify(payload) }),
+  exportVipOrganizer: (payload: any) => request<{
+    download_url: string | null;
+    previews: string[];
+    generated_count: number;
+    missing: string[];
+  }>("/api/vip-organizer/export", { method: "POST", body: JSON.stringify(payload) }),
   startVipOrganizerSession: (previousSessionId?: string) => request<{ session_id: string }>("/api/vip-organizer/session", {
     method: "POST",
     body: JSON.stringify({ previous_session_id: previousSessionId || null })

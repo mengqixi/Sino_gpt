@@ -55,7 +55,7 @@ _PREVIEW_LOCKS: dict[str, Lock] = {}
 _FAST_SLOT_PREVIEW_LOCK = Lock()
 _SLOT_PREVIEW_GENERATIONS_GUARD = Lock()
 _SLOT_PREVIEW_GENERATIONS: dict[tuple[str, str, str, str], int] = {}
-PREVIEW_RENDER_VERSION = 34
+PREVIEW_RENDER_VERSION = 35
 ORGANIZER_LAYER_RENDER_VERSION = 1
 DECODED_SOURCE_CACHE_VERSION = 1
 MAX_PREVIEW_CACHE_ENTRIES = 48
@@ -496,6 +496,43 @@ def _image_metrics(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_centered_wordmark(hsv: np.ndarray) -> bool:
+    """Look for four evenly spaced metal letters, away from edge hardware."""
+    h, w = hsv.shape[:2]
+    if min(h, w) < 100:
+        return False
+    region = hsv[h // 5:9 * h // 10, w // 4:3 * w // 4]
+    gold = cv2.inRange(region, (7, 30, 100), (40, 255, 255))
+    mask = cv2.morphologyEx(gold, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    stats = cv2.connectedComponentsWithStats(mask)[2][1:]
+    widths, heights, areas = stats[:, 2:].T
+    letters = stats[
+        (heights >= h * 0.025) & (heights <= h * 0.15)
+        & (widths >= heights * 0.25) & (widths <= heights * 0.9)
+        & (areas >= widths * heights * 0.15)
+    ]
+    if not 4 <= len(letters) <= 40:
+        return False
+    letters = letters[letters[:, 0].argsort()]
+    row_centers = letters[:, 1] + letters[:, 3] / 2
+    for i in range(len(letters) - 3):
+        x, y, widths, heights, _ = letters[i:i + 4].T
+        centers = x + widths / 2
+        gaps = np.diff(centers)
+        size = heights.mean()
+        if (
+            abs(centers.mean() - region.shape[1] / 2) <= w * 0.08
+            and np.ptp(heights) < size * 0.3
+            and np.ptp(y + heights / 2) < size * 0.25
+            and size * 0.55 < gaps.min() <= gaps.max() < size * 1.6
+            and np.ptp(gaps) < size * 0.3
+            # Reject a run of zipper teeth that contains a matching subsequence.
+            and np.count_nonzero(np.abs(row_centers - row_centers[i]) < size * 0.25) == 4
+        ):
+            return True
+    return False
+
+
 @lru_cache(maxsize=256)
 def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: str) -> dict[str, float | int]:
     """Reuse only scalar measurements, never decoded images or their arrays."""
@@ -526,15 +563,21 @@ def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: st
         ]
     )
     background = np.median(border, axis=0)
-    distance = np.linalg.norm(rgb.astype(np.float32) - background, axis=2)
-    mask = (distance > 30).astype(np.uint8)
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
-    keep_ids = [index for index in range(1, count) if stats[index, cv2.CC_STAT_AREA] > sh * sw * 0.00035]
-    foreground = np.isin(labels, keep_ids)
-    ys, xs = np.where(foreground)
-    if len(xs):
-        box_width = int(xs.max() - xs.min() + 1)
-        box_height = int(ys.max() - ys.min() + 1)
+    # Median channels are integers or half-integers. Compare squared RGB
+    # distances directly, without allocating full float64 image buffers.
+    delta = rgb.astype(np.float32)
+    delta -= background.astype(np.float32)
+    mask = (np.einsum("ijk,ijk->ij", delta, delta) > 30 ** 2).astype(np.uint8)
+    del delta
+    _, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+    # Connected components are disjoint. Their areas and union bounds are
+    # already known, so there is no need to build a second pixel coordinate list.
+    keep_ids = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] > sh * sw * 0.00035) + 1
+    kept = stats[keep_ids]
+    if keep_ids.size:
+        lefts, tops = kept[:, cv2.CC_STAT_LEFT], kept[:, cv2.CC_STAT_TOP]
+        box_width = int((lefts + kept[:, cv2.CC_STAT_WIDTH]).max() - lefts.min())
+        box_height = int((tops + kept[:, cv2.CC_STAT_HEIGHT]).max() - tops.min())
         bbox_ratio = box_width * box_height / (sw * sh)
         object_ratio = box_width / max(1, box_height)
     else:
@@ -548,9 +591,10 @@ def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: st
     main_center_y = 0.5
     main_top_fill_ratio = 0.0
     main_bottom_fill_ratio = 0.0
+    main_base_fill_ratio = 0.0
     main_body_side_edge_ratio = 999.0
-    if keep_ids:
-        main_id = max(keep_ids, key=lambda index: int(stats[index, cv2.CC_STAT_AREA]))
+    if keep_ids.size:
+        main_id = keep_ids[kept[:, cv2.CC_STAT_AREA].argmax()]
         left = int(stats[main_id, cv2.CC_STAT_LEFT])
         top = int(stats[main_id, cv2.CC_STAT_TOP])
         main_width = int(stats[main_id, cv2.CC_STAT_WIDTH])
@@ -560,15 +604,16 @@ def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: st
         main_component_fill_ratio = main_area / max(1, main_width * main_height)
         main_center_x = float(centroids[main_id, 0] / sw)
         main_center_y = float(centroids[main_id, 1] / sh)
-        component_mask = (labels == main_id).astype(np.uint8)
-        component_crop = component_mask[top:top + main_height, left:left + main_width]
+        component_crop = (labels[top:top + main_height, left:left + main_width] == main_id).astype(np.uint8)
         mirrored = cv2.flip(component_crop, 1)
         main_symmetry_error = float(np.mean(component_crop != mirrored))
         split = max(1, main_height // 2)
         main_top_fill_ratio = float(component_crop[:split].mean())
         main_bottom_fill_ratio = float(component_crop[split:].mean())
-        component_points = np.column_stack(np.where(component_mask > 0)[::-1]).astype(np.float32)
-        if len(component_points) >= 5:
+        main_base_fill_ratio = float(component_crop[3 * main_height // 4:].mean())
+        if main_area >= 5:
+            component_points = cv2.findNonZero(component_crop).reshape(-1, 2).astype(np.float32)
+            component_points += (left, top)
             _, eigenvectors, _ = cv2.PCACompute2(component_points, mean=None)
             angle = abs(float(np.degrees(np.arctan2(eigenvectors[0, 1], eigenvectors[0, 0]))))
             main_angle_degrees = min(angle, 180.0 - angle)
@@ -576,7 +621,7 @@ def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: st
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     edge_map = cv2.Canny(gray, 80, 180) > 0
     edge_ratio = float(np.mean(edge_map))
-    if keep_ids and main_width >= 12 and main_height >= 12:
+    if keep_ids.size and main_width >= 12 and main_height >= 12:
         body_top = min(sh, top + int(main_height * 0.45))
         body_bottom = min(sh, top + int(main_height * 0.95))
         left_end = min(sw, left + int(main_width * 0.20))
@@ -599,7 +644,7 @@ def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: st
     )
     strict_gold = (hue >= 8) & (hue <= 35) & (saturation >= 65) & (value >= 110)
     center_gold = gold[int(sh * 0.25):int(sh * 0.78), int(sw * 0.25):int(sw * 0.75)]
-    if keep_ids:
+    if keep_ids.size:
         logo_left = max(0, int(left + main_width * 0.28))
         logo_right = min(sw, int(left + main_width * 0.72))
         logo_top = max(0, int(top + main_height * 0.45))
@@ -607,9 +652,21 @@ def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: st
         strict_center_gold = strict_gold[logo_top:logo_bottom, logo_left:logo_right]
     else:
         strict_center_gold = strict_gold[0:0, 0:0]
-    foreground_ratio = float(foreground.mean())
+    foreground_ratio = int(kept[:, cv2.CC_STAT_AREA].sum()) / (sh * sw)
     foreground_fill_ratio = foreground_ratio / bbox_ratio if bbox_ratio else 0.0
+    # Low-frequency brightness survives texture, white seams and gold-coloured lining.
+    thumb = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
+    asymmetry = float(np.mean(cv2.absdiff(thumb, cv2.flip(thumb, 1)) > 50))
+    center_shadow = float(np.median(thumb) - np.median(thumb[18:46, 16:48]))
+    wordmark = (
+        alpha_ratio <= 0.02 and bbox_ratio >= 0.20 and asymmetry < 0.10
+        and center_shadow < 20 and _has_centered_wordmark(hsv)
+    )
     return {
+        "view_asymmetry": round(asymmetry, 4),
+        "view_center_shadow": round(center_shadow, 2),
+        "view_wordmark": int(wordmark),
+        "main_base_fill_ratio": round(main_base_fill_ratio, 4),
         "alpha_ratio": round(alpha_ratio, 4),
         "foreground_ratio": round(foreground_ratio, 4),
         "foreground_fill_ratio": round(float(foreground_fill_ratio), 4),
@@ -661,10 +718,18 @@ def _classify_product_metrics(item: dict[str, Any]) -> tuple[str, list[str], int
         return "strap", ["strap_chain"], 92, "主体纵向跨度很长且包体占比较小，判断为完整肩带展示"
     if main_ratio < 0.47 and foreground < 0.14 and bbox < 0.32:
         return "side", [], 90, "包体轮廓较窄，判断为侧面视图"
+    if (
+        bbox < 0.35 and main_fill < 0.45 and main_symmetry > 0.30
+        and main_top_fill > main_bottom_fill and item.get("main_base_fill_ratio", 1) < 0.25
+    ):
+        return "strap", ["strap_chain"], 86, "包身下方有大范围稀疏轮廓，判断为铺开肩带或链条展示"
     looks_like_open_top = (
         main_symmetry >= 0.22
         and main_fill >= 0.48
-        and main_center_y <= 0.57
+        and (main_center_y <= 0.57 or (
+            main_symmetry >= 0.35 and 30 <= main_angle <= 75
+            and abs(main_top_fill - main_bottom_fill) < 0.12
+        ))
         and main_top_fill >= main_bottom_fill * 0.65
         and bbox < 0.45
         and foreground < 0.28
@@ -686,10 +751,19 @@ def _classify_product_metrics(item: dict[str, Any]) -> tuple[str, list[str], int
     )
     if is_closeup:
         tags: list[str] = []
+        if item.get("view_wordmark"):
+            tags = ["logo", "hardware"]
+            if sharpness > 1800 or edge_ratio > 0.12:
+                tags.append("material_texture")
+            return "detail", tags, 90, "局部近景有居中、等高且间距均匀的横排金属字标"
         opening_interior = (
             component_count >= 6
             and main_symmetry >= 0.30
             and main_top_fill > main_bottom_fill
+            and item.get("view_asymmetry", 1) > 0.08
+        ) or (
+            bbox >= 0.75 and fill >= 0.55 and component_count >= 4
+            and item.get("view_center_shadow", 0) >= 25
         ) or (
             not has_shape_metrics
             and fill >= 0.60
@@ -1572,8 +1646,9 @@ def analyze_assets(
         candidates = fixed or [item for item in usable_products if effective_role(item) == role]
         return max(candidates, key=lambda item: (item["role_confidence"], item["sharpness"])) if candidates else None
 
-    def tagged(tag: str) -> list[dict[str, Any]]:
-        return [item for item in usable_products if tag in effective_tags(item)]
+    def tagged(*wanted: str) -> list[dict[str, Any]]:
+        candidates = [item for item in usable_products if any(t in effective_tags(item) for t in wanted)]
+        return [item for item in candidates if item["id"] in tag_overrides] or candidates
 
     def selection_confidence(item: dict[str, Any], role: str | None = None, tag: str | None = None) -> int:
         if role and role_overrides.get(item["id"]) == role:
@@ -1619,6 +1694,18 @@ def analyze_assets(
             item["sharpness"],
         ),
     )
+    # Only compare alternate shots of the same front. An accessory on one side
+    # can otherwise win on colour and sharpness alone.
+    if not fixed_front_views and len(labeled_front_views) > 1:
+        plain_fronts = [
+            item for item in labeled_front_views
+            if abs(view_ratio(item) - view_ratio(front_view)) < 0.06
+            and abs(item["bbox_ratio"] - front_view["bbox_ratio"]) < 0.05
+            and item.get("main_symmetry_error", 1) + 0.02 < front_view.get("main_symmetry_error", 0)
+            and item.get("view_asymmetry", 1) + 0.02 < front_view.get("view_asymmetry", 0)
+        ]
+        if plain_fronts:
+            front_view = min(plain_fronts, key=lambda item: item["view_asymmetry"])
     back_candidates = [item for item in regular_views if item["id"] != front_view["id"]]
     back_view = assigned("back") or (min(
         back_candidates,
@@ -1655,27 +1742,50 @@ def analyze_assets(
     back_id = back_view["id"]
     top_id = top_view["id"]
 
-    detail_views = [item for item in non_transparent if effective_role(item) in {"detail", "bottom", "strap"}]
-    detail_views = detail_views or sorted(
-        non_transparent,
-        key=lambda item: (item["bbox_ratio"], item["foreground_ratio"], item["sharpness"]),
-        reverse=True,
-    )
-    logo_candidates = tagged("logo")
-    logo_view = max(
-        logo_candidates or detail_views,
-        key=lambda item: (effective_role(item) == "detail", item["bbox_ratio"], item["sharpness"]),
-    )
-    interior_candidates = [
-        item for item in usable_products
-        if "interior" in effective_tags(item) or "inner_pocket_label" in effective_tags(item)
+    detail_views = [
+        item for item in non_transparent
+        if effective_role(item) == "detail" and item["id"] not in tag_overrides
     ]
+    logo_candidates = tagged("logo")
+    if not any(effective_role(item) == "detail" or item["id"] in tag_overrides for item in logo_candidates):
+        logo_candidates = [
+            item for item in detail_views if not {"interior", "inner_pocket_label"}.intersection(effective_tags(item))
+        ]
+    logo_fallback = front_view if labeled_front_views else assigned("semi_side") or front_view
+    logo_view = max(
+        logo_candidates or [logo_fallback],
+        key=lambda item: (
+            effective_role(item) == "detail",
+            item.get("view_wordmark", 0),
+            # A straight-on plaque is usually more balanced than a diagonal zipper.
+            -item.get("view_asymmetry", 0),
+            item["bbox_ratio"],
+            item["sharpness"],
+        ),
+    )
+    interior_candidates = tagged("interior", "inner_pocket_label")
     interior_view = max(
-        interior_candidates or [item for item in detail_views if item["id"] != logo_view["id"]] or [logo_view],
-        key=lambda item: (effective_role(item) == "detail", item["foreground_fill_ratio"], item["bbox_ratio"]),
+        interior_candidates or [item for item in detail_views if item["id"] != logo_view["id"]] or [top_view],
+        key=lambda item: (
+            effective_role(item) == "detail",
+            "inner_pocket_label" in effective_tags(item),
+            item.get("main_component_fill_ratio", 0),
+            item["foreground_fill_ratio"],
+            item["bbox_ratio"],
+        ),
     )
     logo_id = logo_view["id"]
     interior_id = interior_view["id"]
+
+    def detail_match(item: dict[str, Any], *wanted: str) -> tuple[int, str]:
+        matched = next((tag for tag in wanted if tag in effective_tags(item)), None)
+        if matched and (effective_role(item) == "detail" or item["id"] in tag_overrides):
+            return selection_confidence(item, tag=matched), ""
+        name = "Logo" if "logo" in wanted else "内里"
+        return 35, f"未识别到独立{name}近景，已使用备选图，请人工确认"
+
+    logo_confidence, logo_warning = detail_match(logo_view, "logo")
+    interior_confidence, interior_warning = detail_match(interior_view, "interior", "inner_pocket_label")
 
     model_ids = [item["id"] for item in sorted(models, key=lambda item: item["sharpness"], reverse=True)]
     model_pick = lambda index: [model_ids[index % len(model_ids)]] if model_ids else []
@@ -1685,16 +1795,16 @@ def analyze_assets(
         "1.jpg": (model_pick(0), 88 if models else 0, "来自独立模特图区，优先选择清晰度较高的照片"),
         "2.jpg": ([angle_view["id"]], selection_confidence(angle_view, role=angle_role), "优先使用半侧面（三分之二角度），缺少时才回退到完整侧面"),
         "3.jpg": ([back_id], selection_confidence(back_view, role="back"), "优先使用背面标签，缺少明确背面图时会回退到完整产品图"),
-        "4.jpg": ([logo_id], selection_confidence(logo_view, tag="logo"), "优先使用局部细节中的ELLE Logo标签"),
-        "15.jpg": ([interior_id], selection_confidence(interior_view, tag="interior"), "优先使用带内里或内袋标签的局部细节"),
+        "4.jpg": ([logo_id], logo_confidence, logo_warning or "优先使用局部细节中的ELLE Logo标签"),
+        "15.jpg": ([interior_id], interior_confidence, interior_warning or "优先使用带内里或内袋标签的局部细节"),
         "30.png": ([front_id], 98 if has_transparent else 35, "检测到透明通道" if has_transparent else "未检测到透明图，暂用正面候选图"),
         "50.jpg": (model_pick(0), 88 if models else 0, "与1.jpg使用同一张模特图，仅按竖版规格重新排版"),
         "401.jpg": ([front_id], 98 if has_transparent else selection_confidence(front_view, role="front"), "优先使用透明正面图生成产品信息页，缺少时回退正面主图"),
         "601.jpg": (model_pick(0), 90 if models else 0, "模特图自动留白排版"),
         "602.jpg": (model_pick(1), 90 if models else 0, "模特图自动留白排版"),
         "603.jpg": (model_pick(2), 90 if models else 0, "模特图自动留白排版"),
-        "604.jpg": ([interior_id], selection_confidence(interior_view, tag="interior"), "与15.jpg使用同一张已确认的内里或结构细节图，并套用详情模板"),
-        "605.jpg": ([logo_id], selection_confidence(logo_view, tag="logo"), "复用ELLE Logo清晰近景候选"),
+        "604.jpg": ([interior_id], interior_confidence, interior_warning or "与15.jpg使用同一张已确认的内里或结构细节图，并套用详情模板"),
+        "605.jpg": ([logo_id], logo_confidence, logo_warning or "复用ELLE Logo清晰近景候选"),
         "606.jpg": ([front_view["id"], angle_view["id"], back_id, top_id], min(
             selection_confidence(front_view, role="front"),
             selection_confidence(angle_view, role=angle_role),
@@ -1708,8 +1818,8 @@ def analyze_assets(
             "0-无logo.jpg": (model_pick(0), 88 if models else 0, "京东800目录模特主图，不叠加ELLE角标"),
             "1.jpg": (model_pick(0), 88 if models else 0, "与0-无logo.jpg使用同一张模特图，叠加京东ELLE角标"),
             "2.jpg": ([angle_view["id"]], selection_confidence(angle_view, role=angle_role), "优先使用半侧面或三分之二角度产品图"),
-            "3.jpg": ([logo_id], selection_confidence(logo_view, tag="logo"), "优先使用ELLE Logo清晰可见的局部细节"),
-            "4.jpg": ([interior_id], selection_confidence(interior_view, tag="interior"), "优先使用内里、开口或内袋细节"),
+            "3.jpg": ([logo_id], logo_confidence, logo_warning or "优先使用ELLE Logo清晰可见的局部细节"),
+            "4.jpg": ([interior_id], interior_confidence, interior_warning or "优先使用内里、开口或内袋细节"),
             "5.jpg": ([front_id], 98 if has_transparent else selection_confidence(front_view, role="front"), "优先使用透明正面图生成尺寸与手机对比模板，缺少时回退正面主图"),
             "透明.png": ([front_id], 98 if has_transparent else 35, "检测到透明通道" if has_transparent else "未检测到透明图，暂用正面候选图"),
         }
@@ -7091,6 +7201,13 @@ def _info_measurement_bbox(cutout: Image.Image) -> tuple[int, int, int, int]:
         (row_counts >= max(6, int(round(max_row_count * 0.10))))
         & (row_spans >= max(12, int(round(full_width * 0.55))))
         & (row_longest_segments >= max(6, int(round(full_width * 0.07))))
+        # Two parallel braided straps can span much of the bag, but each
+        # strand stays thin. Crescent shoulders widen towards the body.
+        & (
+            (np.arange(len(row_counts)) - full_top <= (full_bottom - full_top) * 0.10)
+            | (row_longest_segments >= full_width * 0.11)
+            | (row_counts >= max_row_count * 0.24)
+        )
         & (row_fill >= 0.12)
         & (row_fill <= 0.82)
     )
@@ -7100,6 +7217,19 @@ def _info_measurement_bbox(cutout: Image.Image) -> tuple[int, int, int, int]:
         return full_left, full_top, full_right, full_bottom
 
     body_top, body_bottom = row_run
+    # A domed backpack and a rounded zip top can be narrower than the
+    # dense core. Follow only contiguous, solid rows up to the handle gap.
+    rounded_top = body_top
+    while (
+        rounded_top > full_top
+        and row_longest_segments[rounded_top - 1] >= max_row_count * 0.32
+        and row_fill[rounded_top - 1] >= 0.80
+    ):
+        rounded_top -= 1
+    # White studio backgrounds trapped inside a handle can look opaque.
+    # Reject the entire extension if it is too long to be a rounded edge.
+    if body_top - rounded_top <= min((full_bottom - full_top) * 0.14, (body_bottom - body_top) * 0.25):
+        body_top = rounded_top
     body_mask = mask[body_top:body_bottom]
     column_counts = body_mask.sum(axis=0)
     body_columns = column_counts >= max(2, int(round((body_bottom - body_top) * 0.08)))
@@ -7151,17 +7281,27 @@ def _multi_angle_visual_row_shift(source: Image.Image) -> int:
     return round(13 * handle_lift)
 
 
-def _paste_info_product(
-    canvas: Image.Image,
+def _info_product_layer(
     source: Image.Image,
     adjustment: dict[str, Any] | None,
-) -> tuple[float, float, float, float]:
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
     image_id = source.info.get("_organizer_image_id")
     modified_ns = source.info.get("_organizer_modified_ns")
     if isinstance(image_id, int) and isinstance(modified_ns, int):
         cutout = _cached_product_cutout(image_id, modified_ns, _crop_cache_key(adjustment)).copy()
     else:
         cutout = _product_cutout(_crop_source(source, adjustment))
+    return cutout, _jd_product_body_bbox(cutout)
+
+
+def _paste_info_product(
+    canvas: Image.Image,
+    source: Image.Image,
+    adjustment: dict[str, Any] | None,
+    *,
+    prepared: tuple[Image.Image, tuple[int, int, int, int]] | None = None,
+) -> tuple[float, float, float, float]:
+    cutout, body = prepared or _info_product_layer(source, adjustment)
 
     left, top, right, bottom = INFO_PRODUCT_BOX
     box_width = right - left
@@ -7170,7 +7310,7 @@ def _paste_info_product(
     # Keep the exact/final 401 renderer on the same handle-aware baseline as
     # the live editor so the product does not jump when exact preview arrives.
     handle_lift = _handle_visual_lift(cutout)
-    body_left, body_top, body_right, body_bottom = _jd_product_body_bbox(cutout)
+    body_left, body_top, body_right, body_bottom = body
     automatic_layout = _info_product_auto_layout(
         cutout.width,
         cutout.height,
@@ -7231,6 +7371,20 @@ def _paste_info_product(
         x + body_right * scale,
         y + body_bottom * scale,
     )
+
+
+def _length_ruler_clearance(
+    layer_height: int,
+    body: tuple[int, int, int, int],
+    ruler_body: tuple[float, float, float, float],
+) -> float:
+    """Clear dangling straps without counting them towards physical height.
+
+    Use the ruler's stored scale, not the movable product's current zoom.
+    """
+    body_height = max(1, body[3] - body[1])
+    overhang = max(0, layer_height - body[3])
+    return overhang * (ruler_body[3] - ruler_body[1]) / body_height + 10
 
 
 def _info_ruler_geometry(
@@ -7657,29 +7811,18 @@ def _info_page(
         y += 96 + (len(lines) - 1) * INFO_LINE_HEIGHT
 
     normalized = _normalize_adjustment(adjustment)
-    base_body = (332.0, 242.0, 647.0, 506.0)
-    body = base_body
+    body = (332.0, 242.0, 647.0, 506.0)
+    prepared = _info_product_layer(product_image, adjustment) if product_image is not None else None
     if product_image is not None:
-        if _has_manual_layout_adjustment(adjustment):
-            base_adjustment = {
-                **normalized,
-                "zoom": 1.0,
-                "offset_x": 0.0,
-                "offset_y": 0.0,
-            }
-            base_body = _paste_info_product(
-                Image.new("RGB", image.size, "white"),
-                product_image,
-                base_adjustment,
-            )
-        body = _paste_info_product(image, product_image, adjustment)
-        if not _has_manual_layout_adjustment(adjustment):
-            base_body = body
+        body = _paste_info_product(image, product_image, adjustment, prepared=prepared)
     ruler_body = _stored_product_ruler_base(normalized) or body
     ruler = _info_ruler_geometry(
         ruler_body,
         normalized["product_ruler_gap_scale"],
     )
+    if prepared:
+        clearance = _length_ruler_clearance(prepared[0].height, prepared[1], ruler_body)
+        ruler["horizontal_y"] = max(ruler["horizontal_y"], round(ruler_body[3] + clearance))
     product_ruler_center = (
         (INFO_PRODUCT_BOX[0] + INFO_PRODUCT_BOX[2]) / 2,
         (INFO_PRODUCT_BOX[1] + INFO_PRODUCT_BOX[3]) / 2,
@@ -7696,16 +7839,27 @@ def _info_page(
         segments: list[tuple[tuple[float, float], tuple[float, float]]],
     ) -> None:
         scale = 4
-        layer = Image.new("RGBA", (image.width * scale, image.height * scale), (0, 0, 0, 0))
+        # Keep the original 4x sampling grid, but rasterize only this ruler.
+        # Leave room for half the stroke and the three-pixel Lanczos kernel.
+        padding = 6
+        points = [point for segment in segments for point in segment]
+        left = max(0, math.floor(min(x for x, _ in points)) - padding)
+        top = max(0, math.floor(min(y for _, y in points)) - padding)
+        right = min(image.width, math.ceil(max(x for x, _ in points)) + padding)
+        bottom = min(image.height, math.ceil(max(y for _, y in points)) + padding)
+        if right <= left or bottom <= top:
+            return
+        size = right - left, bottom - top
+        layer = Image.new("RGBA", (size[0] * scale, size[1] * scale), (0, 0, 0, 0))
         layer_draw = ImageDraw.Draw(layer)
         for start, end in segments:
             layer_draw.line(
-                (start[0] * scale, start[1] * scale, end[0] * scale, end[1] * scale),
+                [((x - left) * scale, (y - top) * scale) for x, y in (start, end)],
                 fill=line_color,
                 width=2 * scale,
             )
-        layer = layer.resize(image.size, Image.Resampling.LANCZOS)
-        image.paste(layer, (0, 0), layer)
+        layer = layer.resize(size, Image.Resampling.LANCZOS)
+        image.paste(layer, (left, top), layer)
 
     length_start, length_end = _transform_product_ruler_segment(
         (ruler["left"], ruler["horizontal_y"]),
@@ -8503,6 +8657,7 @@ def _jd_size_comparison_page(
     else:
         raise ValueError("商品编辑层不存在")
     body_bbox = _jd_product_body_bbox(cutout)
+    layer_height = cutout.height
     layout, base_layout = _jd_comparison_product_layout(
         cutout,
         body_bbox,
@@ -8585,7 +8740,8 @@ def _jd_size_comparison_page(
 
     ruler_gap = max(28, round(width * 0.045))
     product_ruler_body = _stored_product_ruler_base(normalized) or rendered_body
-    horizontal_y = min(height - 70, product_ruler_body[3] + ruler_gap)
+    length_gap = max(ruler_gap, _length_ruler_clearance(layer_height, body_bbox, product_ruler_body))
+    horizontal_y = min(height - 70, round(product_ruler_body[3] + length_gap))
     product_ruler_center = (
         (product_ruler_body[0] + product_ruler_body[2]) / 2,
         product_ruler_body[3],
@@ -9002,7 +9158,8 @@ def _preview_product_info(
     platform: str,
 ) -> dict[str, str]:
     if platform == "vip" and file_name == "401.jpg":
-        return product_info
+        # The product name is metadata, not a rendered field on 401.
+        return {key: value for key, value in product_info.items() if key != "product_name"}
     if platform == "jd" and file_name == "5.jpg":
         # Match slotPreviewSignature: JD 5 only uses these two dimensions.
         return {key: product_info.get(key, "") for key in ("product_length", "product_height")}
@@ -9409,11 +9566,14 @@ def export_package(
     slots: list[dict[str, Any]],
     product_info: dict[str, str],
     platform: str = "vip",
+    *,
+    include_zip: bool = True,
 ) -> dict[str, Any]:
     return run_heavy_task(
         "backend.services.organizer_render_worker",
         {
             "operation": "export",
+            "include_zip": include_zip,
             "session_id": session_id,
             "slots": slots,
             "product_info": product_info,
@@ -9428,6 +9588,8 @@ def _export_package(
     slots: list[dict[str, Any]],
     product_info: dict[str, str],
     platform: str = "vip",
+    *,
+    include_zip: bool = True,
 ) -> dict[str, Any]:
     _assert_session_active(session_id)
     slot_definitions = _platform_slot_definitions(platform)
@@ -9481,15 +9643,17 @@ def _export_package(
             _save_slot_image(image, file_name, output)
             _session_write_checkpoint(session_id)
 
-    platform_label = "京东" if platform == "jd" else "唯品会"
-    zip_path = session_result_dir / f"{platform_label}套图_{export_id}.zip"
-    _session_write_checkpoint(session_id)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(folder.rglob("*")):
-            if path.is_file():
-                archive.write(path, arcname=path.relative_to(folder).as_posix())
     _session_write_checkpoint(session_id)
     preview_paths = [path for path in sorted(folder.rglob("*")) if path.suffix.lower() in {".jpg", ".png"}]
+    download_url = None
+    if include_zip:
+        platform_label = "京东" if platform == "jd" else "唯品会"
+        zip_path = session_result_dir / f"{platform_label}套图_{export_id}.zip"
+        # JPEG/PNG files are already compressed.
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as archive:
+            for path in preview_paths:
+                archive.write(path, arcname=path.relative_to(folder).as_posix())
+        download_url = f"/api/vip-organizer/exports/{session_id}/{export_id}/download"
     previews = []
     for path in preview_paths:
         relative = path.relative_to(folder)
@@ -9499,7 +9663,7 @@ def _export_package(
             previews.append(f"/api/vip-organizer/exports/{session_id}/{export_id}/files/{path.name}")
     _session_write_checkpoint(session_id)
     return {
-        "download_url": f"/api/vip-organizer/exports/{session_id}/{export_id}/download",
+        "download_url": download_url,
         "previews": previews,
         "generated_count": len(previews),
         "missing": missing,

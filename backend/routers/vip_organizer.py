@@ -52,6 +52,10 @@ class ExportPayload(BaseModel):
     target_folder: str = "800"
 
 
+class DownloadPayload(ExportPayload):
+    include_zip: bool = True
+
+
 class PreviewPayload(ExportPayload):
     preview_file_names: list[str] | None = None
 
@@ -293,9 +297,12 @@ def analyze_with_api(payload: ApiAnalyzePayload):
 
 
 @router.post("/export")
-def export(payload: ExportPayload):
+def export(payload: DownloadPayload):
     try:
-        return export_package(payload.session_id, payload.slots, payload.product_info, payload.platform)
+        return export_package(
+            payload.session_id, payload.slots, payload.product_info, payload.platform,
+            include_zip=payload.include_zip,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
