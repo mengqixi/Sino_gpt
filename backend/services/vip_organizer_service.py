@@ -56,7 +56,7 @@ _PREVIEW_LOCKS: dict[str, Lock] = {}
 _FAST_SLOT_PREVIEW_LOCK = Lock()
 _SLOT_PREVIEW_GENERATIONS_GUARD = Lock()
 _SLOT_PREVIEW_GENERATIONS: dict[tuple[str, str, str, str], int] = {}
-PREVIEW_RENDER_VERSION = 35
+PREVIEW_RENDER_VERSION = 36
 ORGANIZER_LAYER_RENDER_VERSION = 1
 DECODED_SOURCE_CACHE_VERSION = 1
 MAX_PREVIEW_CACHE_ENTRIES = 48
@@ -7211,13 +7211,6 @@ def _info_measurement_bbox(cutout: Image.Image) -> tuple[int, int, int, int]:
         (row_counts >= max(6, int(round(max_row_count * 0.10))))
         & (row_spans >= max(12, int(round(full_width * 0.55))))
         & (row_longest_segments >= max(6, int(round(full_width * 0.07))))
-        # Two parallel braided straps can span much of the bag, but each
-        # strand stays thin. Crescent shoulders widen towards the body.
-        & (
-            (np.arange(len(row_counts)) - full_top <= (full_bottom - full_top) * 0.10)
-            | (row_longest_segments >= full_width * 0.11)
-            | (row_counts >= max_row_count * 0.24)
-        )
         & (row_fill >= 0.12)
         & (row_fill <= 0.82)
     )
@@ -7227,19 +7220,6 @@ def _info_measurement_bbox(cutout: Image.Image) -> tuple[int, int, int, int]:
         return full_left, full_top, full_right, full_bottom
 
     body_top, body_bottom = row_run
-    # A domed backpack and a rounded zip top can be narrower than the
-    # dense core. Follow only contiguous, solid rows up to the handle gap.
-    rounded_top = body_top
-    while (
-        rounded_top > full_top
-        and row_longest_segments[rounded_top - 1] >= max_row_count * 0.32
-        and row_fill[rounded_top - 1] >= 0.80
-    ):
-        rounded_top -= 1
-    # White studio backgrounds trapped inside a handle can look opaque.
-    # Reject the entire extension if it is too long to be a rounded edge.
-    if body_top - rounded_top <= min((full_bottom - full_top) * 0.14, (body_bottom - body_top) * 0.25):
-        body_top = rounded_top
     body_mask = mask[body_top:body_bottom]
     column_counts = body_mask.sum(axis=0)
     body_columns = column_counts >= max(2, int(round((body_bottom - body_top) * 0.08)))
@@ -7381,20 +7361,6 @@ def _paste_info_product(
         x + body_right * scale,
         y + body_bottom * scale,
     )
-
-
-def _length_ruler_clearance(
-    layer_height: int,
-    body: tuple[int, int, int, int],
-    ruler_body: tuple[float, float, float, float],
-) -> float:
-    """Clear dangling straps without counting them towards physical height.
-
-    Use the ruler's stored scale, not the movable product's current zoom.
-    """
-    body_height = max(1, body[3] - body[1])
-    overhang = max(0, layer_height - body[3])
-    return overhang * (ruler_body[3] - ruler_body[1]) / body_height + 10
 
 
 def _info_ruler_geometry(
@@ -7830,9 +7796,6 @@ def _info_page(
         ruler_body,
         normalized["product_ruler_gap_scale"],
     )
-    if prepared:
-        clearance = _length_ruler_clearance(prepared[0].height, prepared[1], ruler_body)
-        ruler["horizontal_y"] = max(ruler["horizontal_y"], round(ruler_body[3] + clearance))
     product_ruler_center = (
         (INFO_PRODUCT_BOX[0] + INFO_PRODUCT_BOX[2]) / 2,
         (INFO_PRODUCT_BOX[1] + INFO_PRODUCT_BOX[3]) / 2,
@@ -8667,7 +8630,6 @@ def _jd_size_comparison_page(
     else:
         raise ValueError("商品编辑层不存在")
     body_bbox = _jd_product_body_bbox(cutout)
-    layer_height = cutout.height
     layout, base_layout = _jd_comparison_product_layout(
         cutout,
         body_bbox,
@@ -8750,8 +8712,7 @@ def _jd_size_comparison_page(
 
     ruler_gap = max(28, round(width * 0.045))
     product_ruler_body = _stored_product_ruler_base(normalized) or rendered_body
-    length_gap = max(ruler_gap, _length_ruler_clearance(layer_height, body_bbox, product_ruler_body))
-    horizontal_y = min(height - 70, round(product_ruler_body[3] + length_gap))
+    horizontal_y = min(height - 70, product_ruler_body[3] + ruler_gap)
     product_ruler_center = (
         (product_ruler_body[0] + product_ruler_body[2]) / 2,
         product_ruler_body[3],

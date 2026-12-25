@@ -737,24 +737,13 @@ def test_vip_info_measurement_excludes_thick_tote_handles():
     assert right >= 390
 
 
-def test_measurement_excludes_wide_braided_handle_and_hanging_cords():
-    layer = Image.new("RGBA", (420, 740), (0, 0, 0, 0))
+def test_opaque_short_handle_does_not_raise_body_ruler():
+    layer = Image.new("RGBA", (500, 500), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    draw.line([(87, 310), (150, 60), (210, 25), (270, 60), (333, 310)], fill="pink", width=32)
-    draw.rectangle((10, 310, 409, 639), fill="pink")
-    draw.line((210, 630, 270, 727), fill="pink", width=6)
+    draw.rounded_rectangle((150, 40, 350, 215), radius=80, fill="white", outline="brown", width=10)
+    draw.rectangle((10, 125, 489, 489), fill="brown")
     for measure in (service._info_measurement_bbox, service._jd_product_body_bbox):
-        assert measure(layer) == (10, 310, 410, 640)
-
-
-def test_measurement_recovers_solid_rounded_top_but_stops_at_handle():
-    layer = Image.new("RGBA", (400, 460), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-    draw.arc((150, 20, 250, 160), 180, 360, fill="black", width=12)
-    draw.rounded_rectangle((10, 80, 389, 439), radius=145, fill="brown")
-    for measure in (service._info_measurement_bbox, service._jd_product_body_bbox):
-        _, top, _, _ = measure(layer)
-        assert 80 <= top <= 85
+        assert measure(layer) == (10, 125, 490, 490)
 
 
 def test_opaque_background_inside_tall_handle_is_not_a_rounded_top():
@@ -766,7 +755,7 @@ def test_opaque_background_inside_tall_handle_is_not_a_rounded_top():
     assert service._handle_visual_lift(layer) == 1.0
 
 
-def test_dangling_cord_length_ruler_clears_product_and_keeps_its_own_anchor():
+def test_dangling_cord_keeps_original_length_ruler_gap_and_anchor():
     layer = Image.new("RGBA", (300, 500), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     draw.rectangle((10, 90, 289, 399), fill="red")
@@ -785,15 +774,13 @@ def test_dangling_cord_length_ruler_clears_product_and_keeps_its_own_anchor():
                     page = service._jd_size_comparison_page(None, size, info, adjustment, prepared_cutout=layer)
                 return page, transform.call_args_list[0].args[0][1]
 
-            page, line_y = render(None)
-            pixels = np.asarray(page)
-            red = (pixels[:, :, 0] > 180) & (pixels[:, :, 1] < 70) & (pixels[:, :, 2] < 70)
-            assert line_y >= np.where(red)[0].max() + 9
+            _, line_y = render(None)
             if size == (750, 665):
                 body = service._paste_info_product(Image.new("RGB", size), layer, None)
-                assert line_y < 545
+                assert line_y == service._info_ruler_geometry(body)["horizontal_y"]
             else:
                 body = service._jd_size_product_layout(layer, service._jd_product_body_bbox(layer), size, info, None)["body_box"]
+                assert line_y == body[3] + max(28, round(size[0] * 0.045))
             stored = {f"product_ruler_base_{key}": value for key, value in zip(("left", "top", "right", "bottom"), body)}
             _, moved_line_y = render({**stored, "zoom": 1.15, "offset_y": -0.12})
             assert moved_line_y == line_y
