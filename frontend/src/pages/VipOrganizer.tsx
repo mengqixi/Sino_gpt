@@ -142,7 +142,7 @@ const ORGANIZER_CANVAS_FONT = '"OrganizerNotoSans"';
 // Keep persisted preview signatures aligned with backend PREVIEW_RENDER_VERSION
 // and ORGANIZER_LAYER_RENDER_VERSION. Bump this token whenever either renderer
 // changes so a refresh cannot revive an older exact preview from sessionStorage.
-const ORGANIZER_RENDER_STATE_VERSION = "35:1";
+const ORGANIZER_RENDER_STATE_VERSION = "36:1";
 const ORGANIZER_SESSION_SNAPSHOT_VERSION = 2;
 
 let organizerCanvasFontsReady: Promise<unknown> | null = null;
@@ -1221,23 +1221,11 @@ function liveInfoMeasurementBounds(canvas: HTMLCanvasElement): PixelBounds {
     const crescentShoulder = count >= Math.max(6, Math.round(maxRowWidth * 0.10))
       && rowSpans[index] >= Math.max(12, Math.round(fullWidth * 0.55))
       && rowLongestSegments[index] >= Math.max(6, Math.round(fullWidth * 0.07))
-      && (index - fullTop <= (fullBottom - fullTop) * 0.10
-        || rowLongestSegments[index] >= fullWidth * 0.11
-        || count >= maxRowWidth * 0.24)
       && fill >= 0.12
       && fill <= 0.82;
     return coreBody || crescentShoulder;
   }));
   if (!broadRun) return { left: fullLeft, top: fullTop, right: fullRight, bottom: fullBottom };
-  let roundedTop = broadRun.start;
-  while (roundedTop > fullTop
-    && rowLongestSegments[roundedTop - 1] >= maxRowWidth * 0.32
-    && rowCounts[roundedTop - 1] >= rowSpans[roundedTop - 1] * 0.80) {
-    roundedTop -= 1;
-  }
-  if (broadRun.start - roundedTop <= Math.min((fullBottom - fullTop) * 0.14, (broadRun.end - broadRun.start) * 0.25)) {
-    broadRun.start = roundedTop;
-  }
   const columnCounts = new Array<number>(canvas.width).fill(0);
   for (let y = broadRun.start; y < broadRun.end; y += 1) {
     for (let x = 0; x < canvas.width; x += 1) {
@@ -1277,11 +1265,6 @@ function liveHandleVisualLift(canvas: HTMLCanvasElement) {
     : Math.max(0, Math.min(1, (headroom / bodyHeight - 0.06) / 0.28));
   liveHandleLiftCache.set(canvas, lift);
   return lift;
-}
-
-function lengthRulerClearance(layerHeight: number, body: PixelBounds, rulerBody: PixelBounds) {
-  const overhang = Math.max(0, layerHeight - body.bottom);
-  return overhang * (rulerBody.bottom - rulerBody.top) / Math.max(1, body.bottom - body.top) + 10;
 }
 
 function infoRulerGeometry(body: PixelBounds, gapScale = 1) {
@@ -1983,8 +1966,7 @@ function drawJdComparisonPreview(
   const lengthLabel = dimensionMmLabel(productInfo.product_length, "200mm");
   const heightLabel = dimensionMmLabel(productInfo.product_height, `${Math.round(geometry.heightMm)}mm`);
   const productRulerBody = storedProductRulerBase(draft) || geometry.body;
-  const lengthGap = Math.max(rulerGap, lengthRulerClearance(layer.canvas.height, layer.body, productRulerBody));
-  const horizontalY = Math.min(output.height - 70, Math.round(productRulerBody.bottom + lengthGap));
+  const horizontalY = Math.min(output.height - 70, productRulerBody.bottom + rulerGap);
   const verticalX = Math.max(30, productRulerBody.left - rulerGap);
   const productRulerCenter = {
     x: (productRulerBody.left + productRulerBody.right) / 2,
@@ -2399,10 +2381,6 @@ function LiveSlotPreview({ sourceUrl, sourceImageId, compositePrimaryUrl, compos
           organizerLayerBounds(layerInfo?.product_body_bbox) || undefined
         );
         const ruler = infoRulerGeometry(baseBody, draft.product_ruler_gap_scale || 1);
-        if (infoLayoutBody) {
-          const clearance = lengthRulerClearance(drawSourceHeight, infoLayoutBody, baseBody);
-          ruler.horizontalY = Math.max(ruler.horizontalY, Math.round(baseBody.bottom + clearance));
-        }
         const productRulerCenter = {
           x: areaX + areaWidth / 2,
           y: areaY + areaHeight / 2
