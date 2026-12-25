@@ -237,6 +237,13 @@ const VIP_INFO_WIDTH_EDGE_RANGE = 36;
 const VIP_INFO_WIDTH_EDGE_MAX_SHRINK = 0.08;
 const VIP_INFO_WIDTH_EDGE_MAX_SHIFT_X = 16;
 const VIP_INFO_TEXT_X = 53;
+const VIP_INFO_LINE_HEIGHT = 25;
+const VIP_INFO_MAX_LINES = 5;
+const VIP_INFO_FIELDS = [
+  { key: "main_material", label: "主要材质", title: "材质" },
+  { key: "lining_material", label: "里料材质", title: "里料" },
+  { key: "wearing_method", label: "包型背法", title: "背法" }
+] as const;
 const VIP_INFO_HEIGHT_RULER_SHIFT_Y = 5;
 const VIP_INFO_RULER_COLOR = "#8a8a8a";
 const IMAGE_PREVIEW_ZOOM_MIN = 0.5;
@@ -1266,6 +1273,22 @@ function infoRulerGeometry(body: PixelBounds, gapScale = 1) {
   };
 }
 
+function vipInfoValueLines(value = "") {
+  const lines: string[] = [];
+  for (const paragraph of (value.trim() || "待填写").split(/\r\n?|\n/)) {
+    const chars = Array.from(paragraph);
+    for (let start = 0; start < Math.max(1, chars.length); start += 18) {
+      if (lines.length === VIP_INFO_MAX_LINES) {
+        const last = lines.length - 1;
+        lines[last] = Array.from(lines[last]).slice(0, 17).join("") + "…";
+        return { lines, overflow: true };
+      }
+      lines.push(chars.slice(start, start + 18).join(""));
+    }
+  }
+  return { lines, overflow: false };
+}
+
 function drawVipInfoStaticPreview(
   context: CanvasRenderingContext2D,
   productInfo: Record<string, string>
@@ -1277,20 +1300,23 @@ function drawVipInfoStaticPreview(
   context.textBaseline = "top";
   context.fillText("\u4ea7\u54c1\u4fe1\u606f", 290, 40);
 
-  const rows = [
-    ["\u6750\u8d28", productInfo.main_material || "\u5f85\u586b\u5199"],
-    ["\u91cc\u6599", productInfo.lining_material || "\u5f85\u586b\u5199"],
-    ["\u80cc\u6cd5", productInfo.wearing_method || "\u5f85\u586b\u5199"]
-  ];
-  rows.forEach(([label, value], index) => {
-    const y = 216 + index * 96;
+  // Match _info_page in vip_organizer_service.py, including paragraph gaps.
+  const rows = VIP_INFO_FIELDS.map(({ key, title }) => ({
+    title, lines: vipInfoValueLines(productInfo[key]).lines
+  }));
+  const extraLines = rows.reduce((sum, row) => sum + row.lines.length - 1, 0);
+  let y = Math.max(108, 216 - Math.max(0, extraLines - 3) * VIP_INFO_LINE_HEIGHT);
+  for (const { title, lines } of rows) {
     context.fillStyle = "#111111";
     context.font = `700 20px ${ORGANIZER_CANVAS_FONT}`;
-    context.fillText(label, VIP_INFO_TEXT_X, y);
+    context.fillText(title, VIP_INFO_TEXT_X, y);
     context.fillStyle = "#555555";
     context.font = `400 19px ${ORGANIZER_CANVAS_FONT}`;
-    context.fillText(value.slice(0, 18), VIP_INFO_TEXT_X, y + 34);
-  });
+    lines.forEach((line, index) => {
+      context.fillText(line, VIP_INFO_TEXT_X, y + 34 + index * VIP_INFO_LINE_HEIGHT);
+    });
+    y += 96 + (lines.length - 1) * VIP_INFO_LINE_HEIGHT;
+  }
   context.restore();
 }
 
@@ -2473,6 +2499,7 @@ function slotPreviewSignature(
   };
   return JSON.stringify({
     renderVersion: ORGANIZER_RENDER_STATE_VERSION,
+    infoLayout: platform === "vip" && slot.file_name === "401.jpg" ? 2 : undefined,
     platform,
     targetFolder,
     slot,
@@ -5617,17 +5644,28 @@ export default function VipOrganizer({ active, initialProductFile, onInitialProd
           <div className="organizer-step-header organizer-step-header-simple">
             <div className="organizer-step-heading">
               <h2>3. 商品信息</h2>
-              <p>尺寸统一填写毫米（mm），用于产品信息图和尺寸对比图</p>
+              <p>文字可按回车换行，尺寸统一填写毫米（mm）</p>
             </div>
           </div>
           <div className="organizer-info-grid">
-            <label>商品名称<input value={info.product_name} onChange={(event) => setInfo({ ...info, product_name: event.target.value })} /></label>
+            <label>商品名称<textarea rows={1} value={info.product_name} onChange={(event) => setInfo({ ...info, product_name: event.target.value })} /></label>
             <label>长（mm）<input inputMode="decimal" placeholder="例如：200" value={info.product_length} aria-invalid={Boolean(info.product_length.trim()) && positiveDimensionValue(info.product_length) === null} onChange={(event) => setInfo({ ...info, product_length: event.target.value })} /></label>
             <label>高（mm）<input inputMode="decimal" placeholder="例如：140" value={info.product_height} aria-invalid={Boolean(info.product_height.trim()) && positiveDimensionValue(info.product_height) === null} onChange={(event) => setInfo({ ...info, product_height: event.target.value })} /></label>
             <label>厚（mm）<input inputMode="decimal" placeholder="例如：80" value={info.product_thickness} aria-invalid={Boolean(info.product_thickness.trim()) && positiveDimensionValue(info.product_thickness) === null} onChange={(event) => setInfo({ ...info, product_thickness: event.target.value })} /></label>
-            <label>主要材质<input value={info.main_material} onChange={(event) => setInfo({ ...info, main_material: event.target.value })} /></label>
-            <label>里料材质<input value={info.lining_material} onChange={(event) => setInfo({ ...info, lining_material: event.target.value })} /></label>
-            <label>包型背法<input placeholder="例如：单肩/斜挎" value={info.wearing_method} onChange={(event) => setInfo({ ...info, wearing_method: event.target.value })} /></label>
+            {VIP_INFO_FIELDS.map(({ key, label }) => (
+              <label key={key}>
+                {label}
+                <textarea
+                  rows={1}
+                  placeholder={key === "wearing_method" ? "例如：单肩/斜挎" : undefined}
+                  value={info[key]}
+                  onChange={(event) => setInfo({ ...info, [key]: event.target.value })}
+                />
+                {vipInfoValueLines(info[key]).overflow && (
+                  <small role="status">401 每行最多 18 个字符，超过 {VIP_INFO_MAX_LINES} 行的内容将省略。</small>
+                )}
+              </label>
+            ))}
             <label className="wide">免责声明<textarea rows={2} value={info.disclaimer} onChange={(event) => setInfo({ ...info, disclaimer: event.target.value })} /></label>
           </div>
         </section>

@@ -440,6 +440,29 @@ class VipOrganizerSessionIsolationTests(unittest.TestCase):
         self.assertTrue(upload.is_dir())
         self.assertTrue(result.is_dir())
 
+    def test_analysis_reuses_measurements_but_not_manual_roles(self):
+        session_id = service.start_session()["session_id"]
+        image_id, path = self._add_image_asset(session_id)
+        with patch.object(service.cv2, "imdecode", wraps=service.cv2.imdecode) as decode:
+            first = service.analyze_assets(session_id, [image_id], [], [], {image_id: "front"})
+            second = service.analyze_assets(session_id, [image_id], [], [], platform="jd")
+            self.assertEqual(decode.call_count, 1)
+            self.assertEqual(first["assets"]["product"][0]["selected_role"], "front")
+            self.assertEqual(second["assets"]["product"][0]["selected_role"], "auto")
+            Image.new("RGB", (120, 160), "red").save(path)
+            service.analyze_assets(session_id, [image_id], [], [])
+            self.assertEqual(decode.call_count, 2)
+
+    def test_jd_comparison_cache_ignores_vip_text_but_tracks_dimensions(self):
+        slot = {"image_ids": [1], "adjustments": [], "logo_color": "black"}
+        info = {"product_length": "185", "product_height": "150"}
+        for folder in ("750", "800"):
+            def cache_id(**changes):
+                return service._preview_cache_id("5.jpg", slot, {**info, **changes}, "jd", folder)
+            self.assertEqual(cache_id(), cache_id(main_material="面层\n底层", product_thickness="65"))
+            self.assertNotEqual(cache_id(), cache_id(product_height="140"))
+            self.assertNotEqual(cache_id(), cache_id(product_length="190"))
+
     def test_preview_cache_version_change_forces_a_fresh_render(self):
         session_id = service.start_session()["session_id"]
         slot = {

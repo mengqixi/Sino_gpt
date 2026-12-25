@@ -21,7 +21,7 @@ type GenerateIntent = {
 };
 
 function App() {
-  const [page, setPage] = useState<Page>("recolor");
+  const [page, setPage] = useState<Page>("organizer");
   const [generateIntent, setGenerateIntent] = useState<GenerateIntent | null>(null);
   const [organizerSourceIntent, setOrganizerSourceIntent] = useState<File | null>(null);
   const [sidebarVisible, setSidebarVisible] = useState(true);

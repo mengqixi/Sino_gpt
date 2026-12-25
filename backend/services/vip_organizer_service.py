@@ -104,6 +104,8 @@ INFO_PRODUCT_WIDTH_EDGE_RANGE = 36
 INFO_PRODUCT_WIDTH_EDGE_MAX_SHRINK = 0.08
 INFO_PRODUCT_WIDTH_EDGE_MAX_SHIFT_X = 16
 INFO_TEXT_X = 53
+INFO_LINE_HEIGHT = 25
+INFO_MAX_LINES = 5
 INFO_HEIGHT_RULER_SHIFT_Y = 5
 INFO_LENGTH_LINE_Y = 528
 
@@ -483,9 +485,23 @@ def _validate_session_assets(session_id: str, assets_by_type: dict[str, list[int
 
 def _image_metrics(row: dict[str, Any]) -> dict[str, Any]:
     path = Path(row["file_path"])
+    stat = path.stat()
+    # Each analysis adds its own labels and overrides. Never mutate the
+    # cached measurements or carry classification decisions across platforms.
+    return {
+        **row,
+        "preview_url": f"/api/vip-organizer/assets/{row['id']}/thumbnail",
+        "original_url": f"/api/vip-organizer/assets/{row['id']}/original",
+        **_cached_image_metrics(path, stat.st_mtime_ns, stat.st_size, row["file_name"]),
+    }
+
+
+@lru_cache(maxsize=256)
+def _cached_image_metrics(path: Path, modified_ns: int, size: int, file_name: str) -> dict[str, float | int]:
+    """Reuse only scalar measurements, never decoded images or their arrays."""
     image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     if image is None:
-        raise ValueError(f"无法读取图片：{row['file_name']}")
+        raise ValueError(f"无法读取图片：{file_name}")
     alpha_ratio = 0.0
     if image.ndim == 3 and image.shape[2] == 4:
         alpha_ratio = float(np.mean(image[:, :, 3] < 250))
@@ -594,9 +610,6 @@ def _image_metrics(row: dict[str, Any]) -> dict[str, Any]:
     foreground_ratio = float(foreground.mean())
     foreground_fill_ratio = foreground_ratio / bbox_ratio if bbox_ratio else 0.0
     return {
-        **row,
-        "preview_url": f"/api/vip-organizer/assets/{row['id']}/thumbnail",
-        "original_url": f"/api/vip-organizer/assets/{row['id']}/original",
         "alpha_ratio": round(alpha_ratio, 4),
         "foreground_ratio": round(foreground_ratio, 4),
         "foreground_fill_ratio": round(float(foreground_fill_ratio), 4),
@@ -7605,6 +7618,18 @@ def _draw_rotated_text_centered(
     canvas.paste(rotated, xy, rotated)
 
 
+def _info_value_lines(value: str) -> list[str]:
+    """Keep explicit breaks and wrap the old 18-character limit per line."""
+    lines = []
+    for paragraph in (value.strip() or "待填写").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        for start in range(0, max(1, len(paragraph)), 18):
+            if len(lines) == INFO_MAX_LINES:
+                lines[-1] = lines[-1][:17] + "…"
+                return lines
+            lines.append(paragraph[start:start + 18])
+    return lines
+
+
 def _info_page(
     info: dict[str, str],
     product_image: Image.Image | None = None,
@@ -7616,16 +7641,20 @@ def _info_page(
     title_font = _font(32, True)
     draw.text((290, 40), title, font=title_font, fill="#101010")
 
+    # Mirror drawVipInfoStaticPreview. Keep the gap after the last line of
+    # each paragraph; only lift the column when the lower margin runs out.
     rows = [
-        ("材质", info.get("main_material") or "待填写"),
-        ("里料", info.get("lining_material") or "待填写"),
-        ("背法", info.get("wearing_method") or "待填写"),
+        ("材质", _info_value_lines(info.get("main_material") or "")),
+        ("里料", _info_value_lines(info.get("lining_material") or "")),
+        ("背法", _info_value_lines(info.get("wearing_method") or "")),
     ]
-    y = 216
-    for label, value in rows:
+    extra_lines = sum(len(lines) - 1 for _, lines in rows)
+    y = max(108, 216 - max(0, extra_lines - 3) * INFO_LINE_HEIGHT)
+    for label, lines in rows:
         draw.text((INFO_TEXT_X, y), label, font=_font(20, True), fill="#111111")
-        draw.text((INFO_TEXT_X, y + 34), value[:18], font=_font(19), fill="#555555")
-        y += 96
+        for index, line in enumerate(lines):
+            draw.text((INFO_TEXT_X, y + 34 + index * INFO_LINE_HEIGHT), line, font=_font(19), fill="#555555")
+        y += 96 + (len(lines) - 1) * INFO_LINE_HEIGHT
 
     normalized = _normalize_adjustment(adjustment)
     base_body = (332.0, 242.0, 647.0, 506.0)
@@ -8972,8 +9001,11 @@ def _preview_product_info(
     product_info: dict[str, str],
     platform: str,
 ) -> dict[str, str]:
-    if (platform == "vip" and file_name == "401.jpg") or (platform == "jd" and file_name == "5.jpg"):
+    if platform == "vip" and file_name == "401.jpg":
         return product_info
+    if platform == "jd" and file_name == "5.jpg":
+        # Match slotPreviewSignature: JD 5 only uses these two dimensions.
+        return {key: product_info.get(key, "") for key in ("product_length", "product_height")}
     return {}
 
 
@@ -8995,6 +9027,8 @@ def _preview_cache_id(
         "logo_color": slot["logo_color"],
         "product_info": _preview_product_info(file_name, product_info, platform),
     }
+    if platform == "vip" and file_name == "401.jpg":
+        payload["info_layout"] = 2
     encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:12]
 
