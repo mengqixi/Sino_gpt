@@ -156,7 +156,9 @@
 .organizer-tag-editor > div button.is-active { border-color: #397364; background: #e4f0eb; color: #174f41; font-weight: 700; }
 .organizer-tag-editor .organizer-tags-reset { justify-self: start; min-height: 24px; padding: 2px 0; border: 0; background: transparent; color: #526a62; font-size: 11px; text-decoration: underline; }
 .organizer-info-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
-.organizer-info-grid label { display: grid; gap: 6px; }
+.organizer-info-grid label { display: grid; gap: 6px; align-self: start; min-width: 0; }
+.organizer-info-grid label:not(.wide) textarea { field-sizing: content; min-width: 0; max-height: 10em; }
+.organizer-info-grid small { color: #984405; }
 .organizer-info-grid .wide { grid-column: span 5; }
 .organizer-platform-switcher { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin: -2px -2px 22px; padding: 14px 16px; border: 1px solid #d9e4df; border-radius: 6px; background: #f5f8f6; }
 .organizer-platform-switcher > div:first-child { display: grid; gap: 3px; }

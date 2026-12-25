@@ -14,7 +14,9 @@ from backend.services.vip_organizer_service import (
     _detail_shape_offset_y,
     _api_analysis_prompt,
     _font,
+    _info_page,
     _info_product_auto_layout,
+    _info_value_lines,
     _info_width_ruler_geometry,
     _jd_product_body_bbox,
     _jd_size_product_layout,
@@ -351,6 +353,44 @@ class VipOrganizerClassificationTests(unittest.TestCase):
         assert foreground is not None
         self.assertGreaterEqual(foreground[2] - foreground[0], 270)
         self.assertAlmostEqual((foreground[0] + foreground[2]) / 2, 521.5, delta=2)
+
+    def test_info_page_reflows_each_section_after_manual_breaks(self):
+        info = {
+            "main_material": "面层：合成革",
+            "lining_material": "织物",
+            "wearing_method": "手提/单肩/斜挎",
+        }
+        original = _info_page(info)
+        multiline = _info_page({
+            **info,
+            "main_material": "面层：合成革\r\n底层：牛剖层皮革",
+            "lining_material": "织物\n聚酯纤维",
+        })
+
+        def section(image, top):
+            return np.asarray(image.crop((45, top, 210, top + 58)))
+
+        for top, shift in [(216, 0), (312, 25), (408, 50)]:
+            with self.subTest(top=top):
+                expected = section(original, top)
+                self.assertTrue(np.any(expected < 200))
+                np.testing.assert_array_equal(section(multiline, top + shift), expected)
+        for top in (275, 396):
+            self.assertTrue(np.any(np.asarray(multiline.crop((45, top, 210, top + 24))) < 200))
+            self.assertEqual(multiline.crop((45, top + 24, 210, top + 62)).getextrema(), ((255, 255),) * 3)
+        np.testing.assert_array_equal(np.asarray(original)[:, 220:], np.asarray(multiline)[:, 220:])
+
+    def test_info_page_multiline_limits_and_fallback(self):
+        self.assertEqual(_info_value_lines(" \r\n "), ["待填写"])
+        self.assertEqual(_info_value_lines("甲\r乙\n\n丙"), ["甲", "乙", "", "丙"])
+        self.assertEqual(_info_value_lines("棉" * 18 + "麻"), ["棉" * 18, "麻"])
+        text = "一\n二\n三\n四\n五\n六"
+        self.assertEqual(_info_value_lines(text), ["一", "二", "三", "四", "五…"])
+        page = _info_page(dict.fromkeys(("main_material", "lining_material", "wearing_method"), text))
+        column = np.asarray(page)[:, 45:210]
+        self.assertTrue(np.all(column[:100] == 255))
+        self.assertTrue(np.any(column[630:660] < 200))
+        self.assertTrue(np.all(column[660:] == 255))
 
     def test_info_page_keeps_product_clear_of_lower_dimension_line(self):
         page = Image.new("RGB", (750, 665), "white")
